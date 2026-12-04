@@ -114,16 +114,18 @@ class TestSupabaseAndCloud(unittest.TestCase):
             status_txt = _handle_telegram_command("/status", cfg, meta)
             self.assertIn("RUNNING", status_txt)
             self.assertIn("1 ouvertes", status_txt)
-            pos_txt = _handle_telegram_command("/positions", cfg, meta)
+            self.assertEqual(status_txt, _handle_telegram_command("📊 Statut", cfg, meta))
+            pos_txt = _handle_telegram_command("⚡ Positions", cfg, meta)
             self.assertIn("EURUSD SHORT", pos_txt)
-            self.assertIn("Aucun trade clôturé", _handle_telegram_command("/history", cfg, meta))
+            self.assertIn("Aucun trade clôturé", _handle_telegram_command("📜 Historique", cfg, meta))
             bak_txt = _handle_telegram_command(
-                "/backup",
+                "💾 Backup",
                 cfg,
                 meta,
                 backup_fn=lambda _c: {"status": "UPLOADED", "bytes_gz": 1234, "ts_utc": "2026-12-04T17:00:00Z"},
             )
             self.assertIn("1234 octets", bak_txt)
+            self.assertIn("Clavier mis à jour", _handle_telegram_command("▶️ Reprendre", cfg, meta))
 
 
 if __name__ == "__main__":

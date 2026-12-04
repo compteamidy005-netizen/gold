@@ -56,6 +56,45 @@ def _read_health_snapshot(cfg: SystemConfig, runtime_meta: dict[str, Any]) -> di
     }
 
 
+TELEGRAM_REPLY_KEYBOARD: dict[str, Any] = {
+    "keyboard": [
+        [{"text": "📊 Statut"}, {"text": "⚡ Positions"}],
+        [{"text": "📜 Historique"}, {"text": "💾 Backup"}],
+        [{"text": "❓ Aide"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+_BUTTON_COMMAND_MAP: dict[str, str] = {
+    "📊 statut": "/status",
+    "statut": "/status",
+    "status": "/status",
+    "⚡ positions": "/positions",
+    "positions": "/positions",
+    "📜 historique": "/history",
+    "historique": "/history",
+    "history": "/history",
+    "💾 backup": "/backup",
+    "backup": "/backup",
+    "❓ aide": "/help",
+    "aide": "/help",
+    "help": "/help",
+}
+
+
+def _normalize_telegram_command(text: str) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    lowered = raw.lower()
+    if lowered in _BUTTON_COMMAND_MAP:
+        return _BUTTON_COMMAND_MAP[lowered]
+    if raw.startswith("/"):
+        return raw.split()[0].split("@")[0].lower()
+    return ""
+
+
 def _send_telegram_if_configured(text: str) -> None:
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -64,7 +103,7 @@ def _send_telegram_if_configured(text: str) -> None:
     try:
         requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
+            json={"chat_id": chat_id, "text": text, "reply_markup": TELEGRAM_REPLY_KEYBOARD},
             timeout=10,
         )
     except Exception:
@@ -103,16 +142,16 @@ def _handle_telegram_command(
     runtime_meta: dict[str, Any],
     backup_fn: Any = backup_state_to_supabase,
 ) -> str:
-    cmd = (text or "").strip().split()[0].split("@")[0].lower() if (text or "").strip() else ""
+    cmd = _normalize_telegram_command(text)
     if cmd in ("/start", "/help"):
         return (
             "[GOLD AI] Nexus Trade Alert prêt.\n"
-            "Commandes disponibles :\n"
-            "/status — État du bot, capital, PnL du jour\n"
-            "/positions — Positions ouvertes et ordres en attente\n"
-            "/history — 6 derniers trades clôturés\n"
-            "/backup — Sauvegarde immédiate vers Supabase\n"
-            "/help — Afficher cette aide"
+            "Commandes & boutons tactiles disponibles :\n"
+            "/status (📊 Statut) — État du bot, capital, PnL du jour\n"
+            "/positions (⚡ Positions) — Positions ouvertes et en attente\n"
+            "/history (📜 Historique) — 6 derniers trades clôturés\n"
+            "/backup (💾 Backup) — Sauvegarde immédiate vers Supabase\n"
+            "/help (❓ Aide) — Mettre à jour le clavier et afficher l'aide"
         )
 
     if cmd == "/status":
@@ -198,7 +237,7 @@ def _handle_telegram_command(
             return f"[GOLD AI] Backup Supabase OK ({res.get('bytes_gz', 0)} octets) @ {res.get('ts_utc')}"
         return f"[GOLD AI] Backup Supabase : {res.get('status', 'ERREUR')}"
 
-    return "[GOLD AI] Commande inconnue. Envoie /help pour la liste des commandes."
+    return "[GOLD AI] Clavier mis à jour pour Gold AI Trader. Utilise les boutons ci-dessous ou /help."
 
 
 async def _telegram_commands_loop(
@@ -265,13 +304,13 @@ async def _telegram_commands_loop(
                 msg_chat_id = str((msg.get("chat") or {}).get("id") or "")
                 msg_date = int(msg.get("date") or 0)
                 text = (msg.get("text") or "").strip()
-                if msg_chat_id != chat_id or not text.startswith("/") or msg_date < started_ts - 5:
+                if msg_chat_id != chat_id or not text or msg_date < started_ts - 5:
                     continue
                 reply = await asyncio.to_thread(_handle_telegram_command, text, cfg, runtime_meta)
                 await asyncio.to_thread(
                     requests.post,
                     f"{base}/sendMessage",
-                    json={"chat_id": chat_id, "text": reply},
+                    json={"chat_id": chat_id, "text": reply, "reply_markup": TELEGRAM_REPLY_KEYBOARD},
                     timeout=10,
                 )
         except asyncio.CancelledError:
