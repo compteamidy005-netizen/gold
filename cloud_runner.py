@@ -17,7 +17,8 @@ from aiohttp import web
 
 from .agent.catchup import DEFAULT_CATCHUP_SYMBOLS, run_offline_catchup_and_briefing
 from .agent.paper_broker import PaperBroker
-from .config import SystemConfig
+from .config import SystemConfig, compute_price_pnl_usd
+from .data.store import MarketStore
 from .data.supabase_sync import (
     backup_state_to_supabase,
     export_state_snapshot,
@@ -25,7 +26,7 @@ from .data.supabase_sync import (
     restore_state_from_supabase,
 )
 from .data.sync import sync_all
-from .termux_panel import SYMBOLS, watch_async
+from .termux_panel import SYMBOLS, _fmt_px, watch_async
 
 
 def _read_health_snapshot(cfg: SystemConfig, runtime_meta: dict[str, Any]) -> dict[str, Any]:
@@ -68,6 +69,215 @@ def _send_telegram_if_configured(text: str) -> None:
         )
     except Exception:
         pass
+
+
+def _latest_bar_price(store: MarketStore, symbol: str) -> float:
+    for tf in ("5m", "15m", "1h"):
+        bars = store.load_bars(symbol, tf, limit=1)
+        if bars:
+            return float(bars[-1].close)
+    return 0.0
+
+
+def _store_quote_usd_rate(store: MarketStore, symbol: str) -> float | None:
+    clean = symbol.replace("/", "").replace("_", "").upper()
+    if clean.endswith("GBP"):
+        px = _latest_bar_price(store, "GBPUSD")
+        return px if px > 0 else None
+    if clean.endswith("JPY"):
+        px = _latest_bar_price(store, "USDJPY")
+        return (1.0 / px) if px > 0 else None
+    return None
+
+
+def _fmt_uptime(seconds: int) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}h{m:02d}m{sec:02d}s" if h else f"{m}m{sec:02d}s"
+
+
+def _handle_telegram_command(
+    text: str,
+    cfg: SystemConfig,
+    runtime_meta: dict[str, Any],
+    backup_fn: Any = backup_state_to_supabase,
+) -> str:
+    cmd = (text or "").strip().split()[0].split("@")[0].lower() if (text or "").strip() else ""
+    if cmd in ("/start", "/help"):
+        return (
+            "[GOLD AI] Nexus Trade Alert prêt.\n"
+            "Commandes disponibles :\n"
+            "/status — État du bot, capital, PnL du jour\n"
+            "/positions — Positions ouvertes et ordres en attente\n"
+            "/history — 6 derniers trades clôturés\n"
+            "/backup — Sauvegarde immédiate vers Supabase\n"
+            "/help — Afficher cette aide"
+        )
+
+    if cmd == "/status":
+        snap = _read_health_snapshot(cfg, runtime_meta)
+        broker = PaperBroker(cfg.db_path, cfg)
+        acct = broker.get_account_state(int(time.time()))
+        peak = round(float(acct.get("peak_equity_usd") or snap["equity_usd"]), 2)
+        return (
+            f"[GOLD AI] Status ({snap['phase']})\n"
+            f"Equity : ${snap['equity_usd']:.2f} (Peak ${peak:.2f})\n"
+            f"PnL jour : ${snap['daily_pnl_usd']:+.2f}\n"
+            f"Positions : {snap['open_positions']} ouvertes | {snap['pending_orders']} en attente\n"
+            f"Uptime : {_fmt_uptime(int(snap['uptime_sec']))}\n"
+            f"Supabase : {snap['last_supabase_backup'] or 'en attente'}"
+        )
+
+    if cmd == "/positions":
+        store = MarketStore(cfg.db_path)
+        with store.connect() as conn:
+            open_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM paper_positions WHERE status='OPEN' ORDER BY entry_ts DESC").fetchall()
+            ]
+            pend_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM paper_positions WHERE status='PENDING' ORDER BY entry_ts DESC").fetchall()
+            ]
+        if not open_rows and not pend_rows:
+            return "[GOLD AI] Aucune position ouverte ni ordre en attente."
+        lines = ["[GOLD AI] Positions actives :"]
+        for p in open_rows:
+            sym = str(p["symbol"])
+            px = _latest_bar_price(store, sym)
+            unreal = (
+                compute_price_pnl_usd(
+                    sym,
+                    str(p["direction"]),
+                    float(p["entry_fill"]),
+                    px,
+                    float(p["size_oz"]),
+                    quote_usd_rate=_store_quote_usd_rate(store, sym),
+                )
+                if px > 0
+                else 0.0
+            )
+            lines.append(
+                f"• {sym} {p['direction']} | Entrée {_fmt_px(sym, float(p['entry_fill']))} | "
+                f"Actuel {_fmt_px(sym, px) if px > 0 else '--'} | "
+                f"SL {_fmt_px(sym, float(p['stop_loss']))} | TP {_fmt_px(sym, float(p['take_profit']))} | "
+                f"Latent ${unreal:+.2f}"
+            )
+        for p in pend_rows:
+            sym = str(p["symbol"])
+            lines.append(
+                f"• [PENDING] {sym} {p['direction']} @ {_fmt_px(sym, float(p['entry_fill']))} "
+                f"(SL {_fmt_px(sym, float(p['stop_loss']))} / TP {_fmt_px(sym, float(p['take_profit']))})"
+            )
+        return "\n".join(lines)
+
+    if cmd == "/history":
+        broker = PaperBroker(cfg.db_path, cfg)
+        with broker.connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM paper_positions WHERE status='CLOSED' ORDER BY exit_ts DESC LIMIT 6"
+                ).fetchall()
+            ]
+        if not rows:
+            return "[GOLD AI] Aucun trade clôturé enregistré."
+        lines = ["[GOLD AI] Derniers trades clôturés :"]
+        for r in rows:
+            ts_str = datetime.fromtimestamp(int(r.get("exit_ts") or 0), tz=timezone.utc).strftime("%m-%d %H:%M")
+            lines.append(
+                f"• {ts_str}Z {r['symbol']} {r['direction']} : "
+                f"{float(r.get('r_multiple') or 0.0):+.2f}R (${float(r.get('pnl_usd') or 0.0):+.2f}) [{r.get('exit_reason')}]"
+            )
+        return "\n".join(lines)
+
+    if cmd == "/backup":
+        res = backup_fn(cfg)
+        if res.get("status") == "UPLOADED":
+            return f"[GOLD AI] Backup Supabase OK ({res.get('bytes_gz', 0)} octets) @ {res.get('ts_utc')}"
+        return f"[GOLD AI] Backup Supabase : {res.get('status', 'ERREUR')}"
+
+    return "[GOLD AI] Commande inconnue. Envoie /help pour la liste des commandes."
+
+
+async def _telegram_commands_loop(
+    cfg: SystemConfig,
+    stop_evt: asyncio.Event,
+    runtime_meta: dict[str, Any],
+) -> None:
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return
+
+    base = f"https://api.telegram.org/bot{token}"
+    try:
+        await asyncio.to_thread(
+            requests.post,
+            f"{base}/setMyCommands",
+            json={
+                "commands": [
+                    {"command": "status", "description": "État du bot, capital et PnL"},
+                    {"command": "positions", "description": "Positions ouvertes et en attente"},
+                    {"command": "history", "description": "6 derniers trades clôturés"},
+                    {"command": "backup", "description": "Sauvegarder vers Supabase"},
+                    {"command": "help", "description": "Liste des commandes"},
+                ]
+            },
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+    offset = 0
+    started_ts = int(float(runtime_meta.get("started_ts") or time.time()))
+    try:
+        init_resp = await asyncio.to_thread(
+            requests.get,
+            f"{base}/getUpdates",
+            params={"offset": -1, "limit": 1, "timeout": 0, "allowed_updates": '["message"]'},
+            timeout=10,
+        )
+        if init_resp.status_code == 200:
+            res_list = init_resp.json().get("result") or []
+            if res_list:
+                last_msg_date = int((res_list[-1].get("message") or {}).get("date") or 0)
+                if last_msg_date < started_ts - 5:
+                    offset = int(res_list[-1].get("update_id") or 0) + 1
+    except Exception:
+        pass
+
+    while not stop_evt.is_set():
+        try:
+            resp = await asyncio.to_thread(
+                requests.get,
+                f"{base}/getUpdates",
+                params={"offset": offset, "timeout": 20, "allowed_updates": '["message"]'},
+                timeout=25,
+            )
+            data = resp.json() if resp.status_code == 200 else {}
+            for upd in data.get("result") or []:
+                uid = int(upd.get("update_id") or 0)
+                if uid >= offset:
+                    offset = uid + 1
+                msg = upd.get("message") or {}
+                msg_chat_id = str((msg.get("chat") or {}).get("id") or "")
+                msg_date = int(msg.get("date") or 0)
+                text = (msg.get("text") or "").strip()
+                if msg_chat_id != chat_id or not text.startswith("/") or msg_date < started_ts - 5:
+                    continue
+                reply = await asyncio.to_thread(_handle_telegram_command, text, cfg, runtime_meta)
+                await asyncio.to_thread(
+                    requests.post,
+                    f"{base}/sendMessage",
+                    json={"chat_id": chat_id, "text": reply},
+                    timeout=10,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await asyncio.sleep(3.0)
 
 
 async def _supabase_and_alerts_loop(
@@ -175,6 +385,7 @@ async def run_cloud_async(symbol: str = "EURUSD", chart_tf: str = "15m") -> None
 
     runtime_meta["phase"] = "RUNNING"
     sync_task = asyncio.create_task(_supabase_and_alerts_loop(cfg, stop_evt, runtime_meta))
+    tg_task = asyncio.create_task(_telegram_commands_loop(cfg, stop_evt, runtime_meta))
     watch_task = asyncio.create_task(
         watch_async(symbol=symbol, chart_tf=chart_tf, symbols=list(SYMBOLS), use_agy=False, headless=True)
     )
@@ -189,7 +400,8 @@ async def run_cloud_async(symbol: str = "EURUSD", chart_tf: str = "15m") -> None
         stop_evt.set()
         watch_task.cancel()
         sync_task.cancel()
-        await asyncio.gather(watch_task, sync_task, return_exceptions=True)
+        tg_task.cancel()
+        await asyncio.gather(watch_task, sync_task, tg_task, return_exceptions=True)
         if is_supabase_configured():
             try:
                 res = await asyncio.to_thread(backup_state_to_supabase, cfg)

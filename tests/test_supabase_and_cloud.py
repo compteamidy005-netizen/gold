@@ -13,7 +13,7 @@ from gold_ai_trader.agent.memory import CausalMemoryStore
 from gold_ai_trader.agent.paper_broker import PaperBroker
 from gold_ai_trader.agent.risk import RiskVerdict
 from gold_ai_trader.agent.schemas import TradeProposal
-from gold_ai_trader.cloud_runner import _read_health_snapshot
+from gold_ai_trader.cloud_runner import _handle_telegram_command, _read_health_snapshot
 from gold_ai_trader.config import SystemConfig
 from gold_ai_trader.data.store import MarketStore
 from gold_ai_trader.data.supabase_sync import (
@@ -92,6 +92,38 @@ class TestSupabaseAndCloud(unittest.TestCase):
                 self.assertEqual(up["status"], "UPLOADED")
                 down = restore_state_from_supabase(cfg)
                 self.assertEqual(down["status"], "RESTORED")
+
+    def test_telegram_commands_formatting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = SystemConfig.forex_desk()
+            cfg = SystemConfig(
+                db_path=Path(td) / "tg.db",
+                initial_equity_usd=100.0,
+                profit_lock=cfg.profit_lock,
+                risk=cfg.risk,
+                trailing=cfg.trailing,
+                loss_breathing=cfg.loss_breathing,
+                strategy=cfg.strategy,
+            )
+            MarketStore(cfg.db_path)
+            broker = PaperBroker(cfg.db_path, cfg)
+            broker.open_position("ep_tg_1", "EURUSD", "SHORT", 1796000000, 1.085, 1.0872, 1.0674, 2000.0, 0.001, 0.0002)
+            meta = {"phase": "RUNNING", "started_ts": 100.0, "last_backup": "2026-12-04T16:00:00+00:00"}
+
+            self.assertIn("/status", _handle_telegram_command("/help", cfg, meta))
+            status_txt = _handle_telegram_command("/status", cfg, meta)
+            self.assertIn("RUNNING", status_txt)
+            self.assertIn("1 ouvertes", status_txt)
+            pos_txt = _handle_telegram_command("/positions", cfg, meta)
+            self.assertIn("EURUSD SHORT", pos_txt)
+            self.assertIn("Aucun trade clôturé", _handle_telegram_command("/history", cfg, meta))
+            bak_txt = _handle_telegram_command(
+                "/backup",
+                cfg,
+                meta,
+                backup_fn=lambda _c: {"status": "UPLOADED", "bytes_gz": 1234, "ts_utc": "2026-12-04T17:00:00Z"},
+            )
+            self.assertIn("1234 octets", bak_txt)
 
 
 if __name__ == "__main__":
