@@ -14,6 +14,7 @@ from gold_ai_trader.agent.paper_broker import PaperBroker
 from gold_ai_trader.agent.risk import RiskVerdict
 from gold_ai_trader.agent.schemas import TradeProposal
 from gold_ai_trader.cloud_runner import _handle_telegram_command, _read_health_snapshot
+from gold_ai_trader.telegram_assistant import enrich_trade_alert
 from gold_ai_trader.config import SystemConfig
 from gold_ai_trader.data.store import MarketStore
 from gold_ai_trader.data.supabase_sync import (
@@ -106,17 +107,26 @@ class TestSupabaseAndCloud(unittest.TestCase):
                 strategy=cfg.strategy,
             )
             MarketStore(cfg.db_path)
+            mem = CausalMemoryStore(cfg.db_path)
             broker = PaperBroker(cfg.db_path, cfg)
+            prop = TradeProposal("SHORT", 1.085, 1.0872, 1.0674, 0.85, "Sweep PDH + MSS test", "Close above 1.0872", "SIG", ["TF_1H"], "autonomous_quant_engine")
+            rv = RiskVerdict(True, 2000.0, 4.4, 2.0, [])
+            mem.record_episode("ep_tg_1", 1796000000, "EURUSD", {"macro": {"regime": "NORMAL_INVERSE", "changes_24h_pct": {"dxy": 0.25}}, "structure": {}}, prop, rv)
             broker.open_position("ep_tg_1", "EURUSD", "SHORT", 1796000000, 1.085, 1.0872, 1.0674, 2000.0, 0.001, 0.0002)
             meta = {"phase": "RUNNING", "started_ts": 100.0, "last_backup": "2026-12-04T16:00:00+00:00"}
 
             self.assertIn("/status", _handle_telegram_command("/help", cfg, meta))
             status_txt = _handle_telegram_command("/status", cfg, meta)
             self.assertIn("RUNNING", status_txt)
-            self.assertIn("1 ouvertes", status_txt)
+            self.assertIn("position active", status_txt)
             self.assertEqual(status_txt, _handle_telegram_command("📊 Statut", cfg, meta))
             pos_txt = _handle_telegram_command("⚡ Positions", cfg, meta)
             self.assertIn("EURUSD SHORT", pos_txt)
+            self.assertIn("Sweep PDH + MSS test", pos_txt)
+            self.assertIn("Close above 1.0872", pos_txt)
+            ana_txt = _handle_telegram_command("🧠 Analyse Marché", cfg, meta)
+            self.assertIn("Analyse Multi-Paires", ana_txt)
+            self.assertIn("EURUSD", ana_txt)
             self.assertIn("Aucun trade clôturé", _handle_telegram_command("📜 Historique", cfg, meta))
             bak_txt = _handle_telegram_command(
                 "💾 Backup",
@@ -124,8 +134,13 @@ class TestSupabaseAndCloud(unittest.TestCase):
                 meta,
                 backup_fn=lambda _c: {"status": "UPLOADED", "bytes_gz": 1234, "ts_utc": "2026-12-04T17:00:00Z"},
             )
-            self.assertIn("1234 octets", bak_txt)
+            self.assertIn("1.2 Ko", bak_txt)
             self.assertIn("Clavier mis à jour", _handle_telegram_command("▶️ Reprendre", cfg, meta))
+            free_txt = _handle_telegram_command("pourquoi ce trade sur eurusd ?", cfg, meta)
+            self.assertIn("Sweep PDH + MSS test", free_txt)
+            alert_txt = enrich_trade_alert({"title": "EURUSD SHORT (MARKET)", "message": "Entrée 1.08500"}, cfg)
+            self.assertIn("Nouveau trade placé", alert_txt)
+            self.assertIn("Sweep PDH + MSS test", alert_txt)
 
 
 if __name__ == "__main__":

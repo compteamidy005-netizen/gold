@@ -17,8 +17,7 @@ from aiohttp import web
 
 from .agent.catchup import DEFAULT_CATCHUP_SYMBOLS, run_offline_catchup_and_briefing
 from .agent.paper_broker import PaperBroker
-from .config import SystemConfig, compute_price_pnl_usd
-from .data.store import MarketStore
+from .config import SystemConfig
 from .data.supabase_sync import (
     backup_state_to_supabase,
     export_state_snapshot,
@@ -26,7 +25,14 @@ from .data.supabase_sync import (
     restore_state_from_supabase,
 )
 from .data.sync import sync_all
-from .termux_panel import SYMBOLS, _fmt_px, watch_async
+from .telegram_assistant import (
+    TELEGRAM_BOT_COMMANDS,
+    TELEGRAM_REPLY_KEYBOARD,
+    enrich_trade_alert,
+    handle_telegram_message as _handle_telegram_command,
+    send_telegram_message,
+)
+from .termux_panel import SYMBOLS, watch_async
 
 
 def _read_health_snapshot(cfg: SystemConfig, runtime_meta: dict[str, Any]) -> dict[str, Any]:
@@ -56,190 +62,6 @@ def _read_health_snapshot(cfg: SystemConfig, runtime_meta: dict[str, Any]) -> di
     }
 
 
-TELEGRAM_REPLY_KEYBOARD: dict[str, Any] = {
-    "keyboard": [
-        [{"text": "📊 Statut"}, {"text": "⚡ Positions"}],
-        [{"text": "📜 Historique"}, {"text": "💾 Backup"}],
-        [{"text": "❓ Aide"}],
-    ],
-    "resize_keyboard": True,
-    "is_persistent": True,
-}
-
-_BUTTON_COMMAND_MAP: dict[str, str] = {
-    "📊 statut": "/status",
-    "statut": "/status",
-    "status": "/status",
-    "⚡ positions": "/positions",
-    "positions": "/positions",
-    "📜 historique": "/history",
-    "historique": "/history",
-    "history": "/history",
-    "💾 backup": "/backup",
-    "backup": "/backup",
-    "❓ aide": "/help",
-    "aide": "/help",
-    "help": "/help",
-}
-
-
-def _normalize_telegram_command(text: str) -> str:
-    raw = (text or "").strip()
-    if not raw:
-        return ""
-    lowered = raw.lower()
-    if lowered in _BUTTON_COMMAND_MAP:
-        return _BUTTON_COMMAND_MAP[lowered]
-    if raw.startswith("/"):
-        return raw.split()[0].split("@")[0].lower()
-    return ""
-
-
-def _send_telegram_if_configured(text: str) -> None:
-    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
-    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
-    if not token or not chat_id:
-        return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text, "reply_markup": TELEGRAM_REPLY_KEYBOARD},
-            timeout=10,
-        )
-    except Exception:
-        pass
-
-
-def _latest_bar_price(store: MarketStore, symbol: str) -> float:
-    for tf in ("5m", "15m", "1h"):
-        bars = store.load_bars(symbol, tf, limit=1)
-        if bars:
-            return float(bars[-1].close)
-    return 0.0
-
-
-def _store_quote_usd_rate(store: MarketStore, symbol: str) -> float | None:
-    clean = symbol.replace("/", "").replace("_", "").upper()
-    if clean.endswith("GBP"):
-        px = _latest_bar_price(store, "GBPUSD")
-        return px if px > 0 else None
-    if clean.endswith("JPY"):
-        px = _latest_bar_price(store, "USDJPY")
-        return (1.0 / px) if px > 0 else None
-    return None
-
-
-def _fmt_uptime(seconds: int) -> str:
-    s = max(0, int(seconds))
-    h, rem = divmod(s, 3600)
-    m, sec = divmod(rem, 60)
-    return f"{h}h{m:02d}m{sec:02d}s" if h else f"{m}m{sec:02d}s"
-
-
-def _handle_telegram_command(
-    text: str,
-    cfg: SystemConfig,
-    runtime_meta: dict[str, Any],
-    backup_fn: Any = backup_state_to_supabase,
-) -> str:
-    cmd = _normalize_telegram_command(text)
-    if cmd in ("/start", "/help"):
-        return (
-            "[GOLD AI] Nexus Trade Alert prêt.\n"
-            "Commandes & boutons tactiles disponibles :\n"
-            "/status (📊 Statut) — État du bot, capital, PnL du jour\n"
-            "/positions (⚡ Positions) — Positions ouvertes et en attente\n"
-            "/history (📜 Historique) — 6 derniers trades clôturés\n"
-            "/backup (💾 Backup) — Sauvegarde immédiate vers Supabase\n"
-            "/help (❓ Aide) — Mettre à jour le clavier et afficher l'aide"
-        )
-
-    if cmd == "/status":
-        snap = _read_health_snapshot(cfg, runtime_meta)
-        broker = PaperBroker(cfg.db_path, cfg)
-        acct = broker.get_account_state(int(time.time()))
-        peak = round(float(acct.get("peak_equity_usd") or snap["equity_usd"]), 2)
-        return (
-            f"[GOLD AI] Status ({snap['phase']})\n"
-            f"Equity : ${snap['equity_usd']:.2f} (Peak ${peak:.2f})\n"
-            f"PnL jour : ${snap['daily_pnl_usd']:+.2f}\n"
-            f"Positions : {snap['open_positions']} ouvertes | {snap['pending_orders']} en attente\n"
-            f"Uptime : {_fmt_uptime(int(snap['uptime_sec']))}\n"
-            f"Supabase : {snap['last_supabase_backup'] or 'en attente'}"
-        )
-
-    if cmd == "/positions":
-        store = MarketStore(cfg.db_path)
-        with store.connect() as conn:
-            open_rows = [
-                dict(r)
-                for r in conn.execute("SELECT * FROM paper_positions WHERE status='OPEN' ORDER BY entry_ts DESC").fetchall()
-            ]
-            pend_rows = [
-                dict(r)
-                for r in conn.execute("SELECT * FROM paper_positions WHERE status='PENDING' ORDER BY entry_ts DESC").fetchall()
-            ]
-        if not open_rows and not pend_rows:
-            return "[GOLD AI] Aucune position ouverte ni ordre en attente."
-        lines = ["[GOLD AI] Positions actives :"]
-        for p in open_rows:
-            sym = str(p["symbol"])
-            px = _latest_bar_price(store, sym)
-            unreal = (
-                compute_price_pnl_usd(
-                    sym,
-                    str(p["direction"]),
-                    float(p["entry_fill"]),
-                    px,
-                    float(p["size_oz"]),
-                    quote_usd_rate=_store_quote_usd_rate(store, sym),
-                )
-                if px > 0
-                else 0.0
-            )
-            lines.append(
-                f"• {sym} {p['direction']} | Entrée {_fmt_px(sym, float(p['entry_fill']))} | "
-                f"Actuel {_fmt_px(sym, px) if px > 0 else '--'} | "
-                f"SL {_fmt_px(sym, float(p['stop_loss']))} | TP {_fmt_px(sym, float(p['take_profit']))} | "
-                f"Latent ${unreal:+.2f}"
-            )
-        for p in pend_rows:
-            sym = str(p["symbol"])
-            lines.append(
-                f"• [PENDING] {sym} {p['direction']} @ {_fmt_px(sym, float(p['entry_fill']))} "
-                f"(SL {_fmt_px(sym, float(p['stop_loss']))} / TP {_fmt_px(sym, float(p['take_profit']))})"
-            )
-        return "\n".join(lines)
-
-    if cmd == "/history":
-        broker = PaperBroker(cfg.db_path, cfg)
-        with broker.connect() as conn:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM paper_positions WHERE status='CLOSED' ORDER BY exit_ts DESC LIMIT 6"
-                ).fetchall()
-            ]
-        if not rows:
-            return "[GOLD AI] Aucun trade clôturé enregistré."
-        lines = ["[GOLD AI] Derniers trades clôturés :"]
-        for r in rows:
-            ts_str = datetime.fromtimestamp(int(r.get("exit_ts") or 0), tz=timezone.utc).strftime("%m-%d %H:%M")
-            lines.append(
-                f"• {ts_str}Z {r['symbol']} {r['direction']} : "
-                f"{float(r.get('r_multiple') or 0.0):+.2f}R (${float(r.get('pnl_usd') or 0.0):+.2f}) [{r.get('exit_reason')}]"
-            )
-        return "\n".join(lines)
-
-    if cmd == "/backup":
-        res = backup_fn(cfg)
-        if res.get("status") == "UPLOADED":
-            return f"[GOLD AI] Backup Supabase OK ({res.get('bytes_gz', 0)} octets) @ {res.get('ts_utc')}"
-        return f"[GOLD AI] Backup Supabase : {res.get('status', 'ERREUR')}"
-
-    return "[GOLD AI] Clavier mis à jour pour Gold AI Trader. Utilise les boutons ci-dessous ou /help."
-
-
 async def _telegram_commands_loop(
     cfg: SystemConfig,
     stop_evt: asyncio.Event,
@@ -255,15 +77,7 @@ async def _telegram_commands_loop(
         await asyncio.to_thread(
             requests.post,
             f"{base}/setMyCommands",
-            json={
-                "commands": [
-                    {"command": "status", "description": "État du bot, capital et PnL"},
-                    {"command": "positions", "description": "Positions ouvertes et en attente"},
-                    {"command": "history", "description": "6 derniers trades clôturés"},
-                    {"command": "backup", "description": "Sauvegarder vers Supabase"},
-                    {"command": "help", "description": "Liste des commandes"},
-                ]
-            },
+            json={"commands": TELEGRAM_BOT_COMMANDS},
             timeout=10,
         )
     except Exception:
@@ -307,12 +121,7 @@ async def _telegram_commands_loop(
                 if msg_chat_id != chat_id or not text or msg_date < started_ts - 5:
                     continue
                 reply = await asyncio.to_thread(_handle_telegram_command, text, cfg, runtime_meta)
-                await asyncio.to_thread(
-                    requests.post,
-                    f"{base}/sendMessage",
-                    json={"chat_id": chat_id, "text": reply, "reply_markup": TELEGRAM_REPLY_KEYBOARD},
-                    timeout=10,
-                )
+                await asyncio.to_thread(send_telegram_message, reply, token, chat_id, True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -344,10 +153,8 @@ async def _supabase_and_alerts_loop(
                     for ln in lines[seen_alerts:]:
                         if ln.strip():
                             ev = json.loads(ln)
-                            await asyncio.to_thread(
-                                _send_telegram_if_configured,
-                                f"[GOLD AI] {ev.get('title', 'ALERT')}\n{ev.get('message', '')}",
-                            )
+                            enriched = await asyncio.to_thread(enrich_trade_alert, ev, cfg)
+                            await asyncio.to_thread(send_telegram_message, enriched)
                     seen_alerts = len(lines)
             except Exception:
                 pass
