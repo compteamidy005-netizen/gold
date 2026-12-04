@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+storage/*.db
+storage/*.db-wal
+storage/*.db-shm
+storage/binance_3y_cache/
+storage/*.json
+storage/*.jsonl
+tests/
+workflows/
